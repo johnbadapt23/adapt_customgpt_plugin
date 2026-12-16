@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CustomGPT Chat Widget
  * Description: Renders the CustomGPT.ai starter-kit chat widget via a [customgpt_chat] shortcode, self-hosted from this plugin's dist/widget/ folder (not jsDelivr). The widget renders directly into the page DOM (no iframe), so it's styleable with plain CSS. API requests are routed through a server-side proxy so the API key never reaches the browser.
- * Version: 2.20.12
+ * Version: 2.20.13
  * Author: ADAPT
  * Update URI: https://github.com/johnbadapt23/adapt_customgpt_plugin
  */
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * cached citation, because nothing previously invalidated that cache
  * on update.
  */
-define( 'CUSTOMGPT_WIDGET_VERSION', '2.20.12' );
+define( 'CUSTOMGPT_WIDGET_VERSION', '2.20.13' );
 
 /*
  * Credentials.
@@ -550,6 +550,32 @@ final class CustomGPT_Chat_Widget_Plugin {
 
 						return popup;
 					};
+
+					// The citation card's "View source" link is a plain
+					// <a href="{citation.url}" target="_blank"> in the
+					// compiled bundle, not a window.open() call, so the
+					// override above never sees it and a gated URL 403s
+					// when clicked. Catch those clicks (capture phase, so
+					// before the browser follows the link) and send them
+					// through the same signed-preview flow instead.
+					function interceptGatedLink( e ) {
+						if ( e.defaultPrevented || ( 'click' === e.type && 0 !== e.button ) || ( 'auxclick' === e.type && 1 !== e.button ) ) {
+							return;
+						}
+						var link = e.target && e.target.closest ? e.target.closest( 'a[href]' ) : null;
+						if ( ! link ) {
+							return;
+						}
+						var href = link.getAttribute( 'href' ) || '';
+						if ( -1 === href.indexOf( GATED_MARKER ) ) {
+							return;
+						}
+						e.preventDefault();
+						e.stopPropagation();
+						window.open( link.href, '_blank' );
+					}
+					document.addEventListener( 'click', interceptGatedLink, true );
+					document.addEventListener( 'auxclick', interceptGatedLink, true );
 				} )();
 				</script>
 				<?php
@@ -3520,12 +3546,44 @@ final class CustomGPT_Chat_Widget_Plugin {
 			if ( empty( $matched_attachment_ids[ $candidate_filename ] ) ) {
 				continue;
 			}
-			$url = wp_get_attachment_url( $matched_attachment_ids[ $candidate_filename ] );
+			$attachment_id = $matched_attachment_ids[ $candidate_filename ];
+			// Skip a media library record whose file is no longer on
+			// disk. Confirmed live: reports moved into protected-reports/
+			// can leave their original attachment record behind (e.g.
+			// "2023/07/ADAPT-Research-Market-Trend-Report-Use-Data-to-
+			// Determine-the-Actions-with-WalkMe.pdf"), still pointing at
+			// the old path, which 404s. Linking to it is worse than
+			// leaving the citation alone.
+			$attached_file = get_attached_file( $attachment_id );
+			if ( ! $attached_file || ! file_exists( $attached_file ) ) {
+				continue;
+			}
+			$url = wp_get_attachment_url( $attachment_id );
 			if ( $url ) {
 				return array(
 					'url'      => $url,
 					'filename' => $candidate_filename,
 				);
+			}
+		}
+
+		// No live media library match: look for the same file directly
+		// in the protected-reports folder, where gated reports are kept
+		// (and where report posts' own download links point). A match
+		// there goes through the signed-preview flow like any other
+		// gated citation (see GATED_UPLOADS_PATH_MARKER).
+		$uploads = wp_get_upload_dir();
+		if ( empty( $uploads['error'] ) && ! empty( $uploads['basedir'] ) && ! empty( $uploads['baseurl'] ) ) {
+			foreach ( $candidates as $candidate_filename ) {
+				if ( '' === $candidate_filename || false !== strpos( $candidate_filename, '/' ) || false !== strpos( $candidate_filename, '\\' ) ) {
+					continue;
+				}
+				if ( file_exists( trailingslashit( $uploads['basedir'] ) . 'protected-reports/' . $candidate_filename ) ) {
+					return array(
+						'url'      => trailingslashit( $uploads['baseurl'] ) . 'protected-reports/' . rawurlencode( $candidate_filename ),
+						'filename' => $candidate_filename,
+					);
+				}
 			}
 		}
 
