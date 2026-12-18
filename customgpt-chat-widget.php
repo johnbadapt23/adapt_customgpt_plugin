@@ -2,7 +2,7 @@
 /**
  * Plugin Name: CustomGPT Chat Widget
  * Description: Renders the CustomGPT.ai starter-kit chat widget via a [customgpt_chat] shortcode, self-hosted from this plugin's dist/widget/ folder (not jsDelivr). The widget renders directly into the page DOM (no iframe), so it's styleable with plain CSS. API requests are routed through a server-side proxy so the API key never reaches the browser.
- * Version: 2.20.13
+ * Version: 2.20.14
  * Author: ADAPT
  * Update URI: https://github.com/johnbadapt23/adapt_customgpt_plugin
  */
@@ -23,7 +23,7 @@ if ( ! defined( 'ABSPATH' ) ) {
  * cached citation, because nothing previously invalidated that cache
  * on update.
  */
-define( 'CUSTOMGPT_WIDGET_VERSION', '2.20.13' );
+define( 'CUSTOMGPT_WIDGET_VERSION', '2.20.14' );
 
 /*
  * Credentials.
@@ -3509,14 +3509,53 @@ final class CustomGPT_Chat_Widget_Plugin {
 		$lowercased_base  = strtolower( $sanitized_base );
 		$base_name_variants = array_unique( array( $base_name, $sanitized_base, $lowercased_base ) );
 
+		// "ADAPT_" prefix: files on this site are often stored with an
+		// "ADAPT_" prefix that the CustomGPT copy of the same document
+		// doesn't have, or the other way round - confirmed live: the
+		// citation "Government_Persona_Profile_2026.pdf" is
+		// "ADAPT_Government_Persona_Profile_2026.pdf" in the media
+		// library. So each variant is also tried with "ADAPT_" and
+		// "ADAPT-" added, and with an existing ADAPT prefix removed.
+		// Tried after the unprefixed variants, so an exact match still
+		// wins whenever one exists.
+		$prefixed_variants = array();
+		foreach ( $base_name_variants as $variant ) {
+			if ( preg_match( '/^adapt[_-]+(.+)$/i', $variant, $m ) ) {
+				$prefixed_variants[] = $m[1];
+			} else {
+				$prefixed_variants[] = 'ADAPT_' . $variant;
+				$prefixed_variants[] = 'ADAPT-' . $variant;
+				$prefixed_variants[] = 'adapt_' . $variant;
+				$prefixed_variants[] = 'adapt-' . $variant;
+			}
+		}
+		$base_name_variants = array_values( array_unique( array_merge( $base_name_variants, $prefixed_variants ) ) );
+
+		// Trailing year: the CustomGPT copy can carry an edition year the
+		// file on this site doesn't - confirmed live: the citation
+		// "CFO-Persona-Profile-2025.pdf" is "CFO-Persona-Profile.pdf"
+		// (uploaded June 2025) in the media library. Each variant is
+		// also tried with a trailing "-2025" / "_2025" / " 2025"
+		// removed, as the very last resort. Because a different edition
+		// of the same report could share the undated name, such a match
+		// only counts if the file sits in that same year's uploads
+		// folder (e.g. "2025/06/"); see $candidate_years below.
+		$year_variants = array();
+		foreach ( $base_name_variants as $variant ) {
+			if ( preg_match( '/^(.+?)[\s_-]+((?:19|20)\d{2})$/', $variant, $m ) ) {
+				$year_variants[ $m[1] ] = $m[2];
+			}
+		}
+
 		$extensions = array_unique(
 			array_merge( array( $original_ext ), array( 'pdf', 'pptx', 'ppt', 'docx', 'doc' ) )
 		);
 
 		// Every (base name variant, extension) combination this
 		// citation could plausibly match as, in priority order -
-		// $base_name_variants and $extensions together can be up to
-		// 3 x 6 = 18 candidate filenames. These used to be checked
+		// $base_name_variants and $extensions together can be a few
+		// dozen candidate filenames (name variants, with and without
+		// the ADAPT prefix, times 6 extensions). These used to be checked
 		// with one database round trip each (find_attachment_url_by_
 		// exact_filename(), removed below), up to 18 sequential
 		// queries for a single citation with no local match at all -
@@ -3532,10 +3571,20 @@ final class CustomGPT_Chat_Widget_Plugin {
 		// query actually matched wins - identical matching behaviour,
 		// one database round trip no matter how many variants there
 		// are to try.
-		$candidates = array();
+		$candidates      = array();
+		$candidate_years = array(); // year-stripped candidate => year its upload folder must match.
 		foreach ( $base_name_variants as $candidate_base ) {
 			foreach ( $extensions as $candidate_ext ) {
 				$candidates[] = $candidate_base . '.' . $candidate_ext;
+			}
+		}
+		foreach ( $year_variants as $candidate_base => $year ) {
+			foreach ( $extensions as $candidate_ext ) {
+				$candidate = $candidate_base . '.' . $candidate_ext;
+				if ( ! in_array( $candidate, $candidates, true ) ) {
+					$candidates[]                  = $candidate;
+					$candidate_years[ $candidate ] = $year;
+				}
 			}
 		}
 		$candidates = array_values( array_unique( $candidates ) );
@@ -3558,6 +3607,10 @@ final class CustomGPT_Chat_Widget_Plugin {
 			if ( ! $attached_file || ! file_exists( $attached_file ) ) {
 				continue;
 			}
+			if ( isset( $candidate_years[ $candidate_filename ] )
+				&& false === strpos( str_replace( '\\', '/', $attached_file ), '/' . $candidate_years[ $candidate_filename ] . '/' ) ) {
+				continue;
+			}
 			$url = wp_get_attachment_url( $attachment_id );
 			if ( $url ) {
 				return array(
@@ -3575,7 +3628,10 @@ final class CustomGPT_Chat_Widget_Plugin {
 		$uploads = wp_get_upload_dir();
 		if ( empty( $uploads['error'] ) && ! empty( $uploads['basedir'] ) && ! empty( $uploads['baseurl'] ) ) {
 			foreach ( $candidates as $candidate_filename ) {
-				if ( '' === $candidate_filename || false !== strpos( $candidate_filename, '/' ) || false !== strpos( $candidate_filename, '\\' ) ) {
+				// Year-stripped candidates are never used here: files in
+				// protected-reports/ have no year folder to confirm the
+				// edition against.
+				if ( '' === $candidate_filename || isset( $candidate_years[ $candidate_filename ] ) || false !== strpos( $candidate_filename, '/' ) || false !== strpos( $candidate_filename, '\\' ) ) {
 					continue;
 				}
 				if ( file_exists( trailingslashit( $uploads['basedir'] ) . 'protected-reports/' . $candidate_filename ) ) {
